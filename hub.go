@@ -23,11 +23,20 @@ type Event struct {
 	Data       json.RawMessage `json:"data"`
 }
 
-// HubConfig controls the size of connection queues and per-tenant, per-topic history.
+// CancelBus propagates stream cancellation signals across replicas
+// (for example via PostgreSQL LISTEN/NOTIFY, mtc-pubsub, or Redis).
+type CancelBus interface {
+	PublishCancel(ctx context.Context, tenant, topic string) error
+}
+
+// HubConfig controls the size of connection queues, per-tenant history, and cross-replica cancel behavior.
 // A zero HistorySize disables replay.
 type HubConfig struct {
 	BufferSize  int
 	HistorySize int
+	CancelBus   CancelBus
+	CancelTTL   time.Duration
+	Now         func() time.Time
 }
 
 type streamKey struct{ tenant, topic string }
@@ -39,17 +48,26 @@ type subscription struct {
 	reason string
 }
 
+type cancelWatcher struct {
+	cancel context.CancelCauseFunc
+}
+
 // Hub routes events without waiting for slow subscribers.
 type Hub struct {
 	mu          sync.Mutex
 	config      HubConfig
 	subscribers map[*subscription]struct{}
 	history     map[streamKey][]Event
+	watchers    map[streamKey]map[*cancelWatcher]struct{}
+	tombstones  map[streamKey]time.Time
 	closed      bool
 	wg          sync.WaitGroup
 }
 
-var ErrClosed = errors.New("realtime hub closed")
+var (
+	ErrClosed         = errors.New("realtime hub closed")
+	ErrStreamCanceled = errors.New("realtime stream canceled")
+)
 
 func NewHub(config HubConfig) *Hub {
 	if config.BufferSize <= 0 {
@@ -58,7 +76,19 @@ func NewHub(config HubConfig) *Hub {
 	if config.HistorySize < 0 {
 		config.HistorySize = 0
 	}
-	return &Hub{config: config, subscribers: make(map[*subscription]struct{}), history: make(map[streamKey][]Event)}
+	if config.CancelTTL <= 0 {
+		config.CancelTTL = 30 * time.Second
+	}
+	if config.Now == nil {
+		config.Now = time.Now
+	}
+	return &Hub{
+		config:      config,
+		subscribers: make(map[*subscription]struct{}),
+		history:     make(map[streamKey][]Event),
+		watchers:    make(map[streamKey]map[*cancelWatcher]struct{}),
+		tombstones:  make(map[streamKey]time.Time),
+	}
 }
 
 // Publish copies the payload and delivers it only to matching tenant and topic subscriptions.
@@ -112,6 +142,13 @@ func (h *Hub) subscribe(tenant string, topics []string, lastID string) (*subscri
 	if h.closed {
 		return nil, nil, ErrClosed
 	}
+	now := h.config.Now()
+	h.pruneTombstonesLocked(now)
+	for _, topic := range topics {
+		if h.isTombstonedLocked(streamKey{tenant, topic}, now) {
+			return nil, nil, ErrStreamCanceled
+		}
+	}
 	s := &subscription{tenant: tenant, topics: make(map[string]bool), events: make(chan Event, h.config.BufferSize), done: make(chan struct{})}
 	for _, topic := range topics {
 		s.topics[topic] = true
@@ -145,6 +182,11 @@ func (h *Hub) addTopic(s *subscription, topic string) bool {
 	if _, ok := h.subscribers[s]; !ok {
 		return false
 	}
+	now := h.config.Now()
+	h.pruneTombstonesLocked(now)
+	if h.isTombstonedLocked(streamKey{s.tenant, topic}, now) {
+		return false
+	}
 	s.topics[topic] = true
 	return true
 }
@@ -155,6 +197,12 @@ func (h *Hub) Close(ctx context.Context) error {
 	h.closed = true
 	for s := range h.subscribers {
 		h.stopLocked(s, "shutdown")
+	}
+	for key, group := range h.watchers {
+		for w := range group {
+			w.cancel(ErrClosed)
+		}
+		delete(h.watchers, key)
 	}
 	h.mu.Unlock()
 	done := make(chan struct{})

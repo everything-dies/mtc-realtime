@@ -18,6 +18,7 @@ type GatewayConfig struct {
 	Tokens                 platform.Tokens
 	Hub                    *Hub
 	WSPath, SSEPath        string
+	CancelPath             string // Optional POST endpoint (e.g. "/realtime/cancel") for authenticated stream cancellation.
 	AllowedOrigins         []string
 	AuthorizeTopic         func(context.Context, platform.Identity, string) error
 	HeartbeatInterval      time.Duration
@@ -42,11 +43,13 @@ func NewGateway(config GatewayConfig) *Gateway {
 // Wrap mounts the gateway alongside the application's handler.
 func (g *Gateway) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case g.config.WSPath:
+		switch {
+		case r.URL.Path == g.config.WSPath:
 			g.serve(w, r, true)
-		case g.config.SSEPath:
+		case r.URL.Path == g.config.SSEPath:
 			g.serve(w, r, false)
+		case g.config.CancelPath != "" && r.URL.Path == g.config.CancelPath:
+			g.serveCancel(w, r)
 		default:
 			next.ServeHTTP(w, r)
 		}
@@ -126,6 +129,10 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, ws bool) {
 	}
 	sub, replay, err := g.config.Hub.subscribe(caller.Tenant, topics, lastID)
 	if err != nil {
+		if err == ErrStreamCanceled {
+			http.Error(w, "stream canceled", http.StatusGone)
+			return
+		}
 		http.Error(w, "hub closed", http.StatusServiceUnavailable)
 		return
 	}
@@ -135,6 +142,46 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, ws bool) {
 		return
 	}
 	g.sse(w, r, sub, replay)
+}
+
+func (g *Gateway) serveCancel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if g.config.Hub == nil || g.config.Tokens == nil {
+		http.Error(w, "gateway unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	parts := strings.Fields(r.Header.Get("Authorization"))
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	caller, err := g.config.Tokens.Verify(r.Context(), parts[1])
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if caller.Tenant == "" || !caller.Can(caller.Tenant, "read") || (g.config.DenyAgents && caller.IsAgent()) || (g.config.RequireMFA && !caller.HasMFA()) || !caller.AuthFresh(time.Now(), g.config.MaxAuthAge) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	topic := strings.TrimSpace(r.URL.Query().Get("topic"))
+	if topic == "" {
+		http.Error(w, "topic required", http.StatusBadRequest)
+		return
+	}
+	if g.authorize(r.Context(), caller, topic) != nil {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if err := g.config.Hub.Cancel(r.Context(), caller.Tenant, topic); err != nil {
+		http.Error(w, "cancel propagation failed", http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
 }
 func (g *Gateway) sse(w http.ResponseWriter, r *http.Request, s *subscription, replay []Event) {
 	controller := http.NewResponseController(w)
@@ -210,8 +257,11 @@ func (g *Gateway) websocket(w http.ResponseWriter, r *http.Request, caller platf
 		select {
 		case <-s.done:
 			status, reason := websocket.StatusGoingAway, "server shutting down"
-			if s.reason == "slow" {
+			switch s.reason {
+			case "slow":
 				status, reason = websocket.StatusPolicyViolation, "slow consumer"
+			case "canceled":
+				status, reason = websocket.StatusNormalClosure, "stream canceled"
 			}
 			_ = c.Close(status, reason)
 		case <-finished:

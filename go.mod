@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/coder/websocket v1.8.15
-	github.com/everything-dies/mechanization-takes-command v0.11.0
+	github.com/everything-dies/mechanization-takes-command v0.17.0
 )
 
 require (
