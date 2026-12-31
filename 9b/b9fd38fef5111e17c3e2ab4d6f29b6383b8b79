@@ -1,0 +1,26 @@
+README.md
+  h_c82b19fdcb9818 42-45
+cancel.go
+  h_c82b19fdcb9818 1-128
+cancel_test.go
+  h_c82b19fdcb9818 1-234
+gateway.go
+  h_c82b19fdcb9818 21,46-47,49,51-52,132-135,146-185,260-261,263-264
+go.mod
+  h_c82b19fdcb9818 7
+go.sum
+  h_c82b19fdcb9818 9-10
+hub.go
+  h_c82b19fdcb9818 26-32,37-39,51-54,61-62,67-70,79-91,145-151,185-189,201-206
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "9bb9fd38fef5111e17c3e2ab4d6f29b6383b8b79",
+  "prompts": {},
+  "humans": {
+    "h_c82b19fdcb9818": {
+      "author": "Fernando Camargo <camargodelbuono@gmail.com>"
+    }
+  }
+}
