@@ -1,0 +1,179 @@
+package realtime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/everything-dies/mechanization-takes-command/platform"
+)
+
+// Event is a tenant-scoped message delivered to subscribers.
+type Event struct {
+	ID         string          `json:"id"`
+	Topic      string          `json:"topic"`
+	Tenant     string          `json:"tenant"`
+	Type       string          `json:"type"`
+	TraceID    string          `json:"traceId,omitempty"`
+	OccurredAt time.Time       `json:"occurredAt"`
+	Data       json.RawMessage `json:"data"`
+}
+
+// HubConfig controls the size of connection queues and per-tenant, per-topic history.
+// A zero HistorySize disables replay.
+type HubConfig struct {
+	BufferSize  int
+	HistorySize int
+}
+
+type streamKey struct{ tenant, topic string }
+type subscription struct {
+	tenant string
+	topics map[string]bool
+	events chan Event
+	done   chan struct{}
+	reason string
+}
+
+// Hub routes events without waiting for slow subscribers.
+type Hub struct {
+	mu          sync.Mutex
+	config      HubConfig
+	subscribers map[*subscription]struct{}
+	history     map[streamKey][]Event
+	closed      bool
+	wg          sync.WaitGroup
+}
+
+var ErrClosed = errors.New("realtime hub closed")
+
+func NewHub(config HubConfig) *Hub {
+	if config.BufferSize <= 0 {
+		config.BufferSize = 64
+	}
+	if config.HistorySize < 0 {
+		config.HistorySize = 0
+	}
+	return &Hub{config: config, subscribers: make(map[*subscription]struct{}), history: make(map[streamKey][]Event)}
+}
+
+// Publish copies the payload and delivers it only to matching tenant and topic subscriptions.
+func (h *Hub) Publish(ctx context.Context, event Event) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if event.Tenant == "" || event.Topic == "" || strings.ContainsAny(event.ID+event.Type, "\r\n\x00") || !json.Valid(event.Data) {
+		return errors.New("event requires tenant, topic, and valid JSON data")
+	}
+	event.Data = append(json.RawMessage(nil), event.Data...)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrClosed
+	}
+	if h.config.HistorySize > 0 {
+		k := streamKey{event.Tenant, event.Topic}
+		history := append(h.history[k], event)
+		if len(history) > h.config.HistorySize {
+			history = append([]Event(nil), history[len(history)-h.config.HistorySize:]...)
+		}
+		h.history[k] = history
+	}
+	for s := range h.subscribers {
+		if s.tenant != event.Tenant || !s.topics[event.Topic] {
+			continue
+		}
+		select {
+		case s.events <- event:
+		default:
+			h.stopLocked(s, "slow")
+			log.Printf("realtime: dropped slow subscriber")
+		}
+	}
+	return nil
+}
+
+func (h *Hub) stopLocked(s *subscription, reason string) {
+	if _, ok := h.subscribers[s]; !ok {
+		return
+	}
+	delete(h.subscribers, s)
+	s.reason = reason
+	close(s.done)
+}
+
+func (h *Hub) subscribe(tenant string, topics []string, lastID string) (*subscription, []Event, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return nil, nil, ErrClosed
+	}
+	s := &subscription{tenant: tenant, topics: make(map[string]bool), events: make(chan Event, h.config.BufferSize), done: make(chan struct{})}
+	for _, topic := range topics {
+		s.topics[topic] = true
+	}
+	var replay []Event
+	if lastID != "" {
+		// The ID identifies a position in one topic; other topics start with live events.
+		for _, topic := range topics {
+			history := h.history[streamKey{tenant, topic}]
+			for i := len(history) - 1; i >= 0; i-- {
+				if history[i].ID == lastID {
+					replay = append(replay, history[i+1:]...)
+					break
+				}
+			}
+		}
+	}
+	h.subscribers[s] = struct{}{}
+	h.wg.Add(1)
+	return s, replay, nil
+}
+func (h *Hub) unsubscribe(s *subscription) {
+	h.mu.Lock()
+	h.stopLocked(s, "closed")
+	h.mu.Unlock()
+	h.wg.Done()
+}
+func (h *Hub) addTopic(s *subscription, topic string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.subscribers[s]; !ok {
+		return false
+	}
+	s.topics[topic] = true
+	return true
+}
+
+// Close stops accepting events and waits for active transport handlers to exit.
+func (h *Hub) Close(ctx context.Context) error {
+	h.mu.Lock()
+	h.closed = true
+	for s := range h.subscribers {
+		h.stopLocked(s, "shutdown")
+	}
+	h.mu.Unlock()
+	done := make(chan struct{})
+	go func() { h.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type sink struct {
+	hub   *Hub
+	topic string
+}
+
+// SinkAdapter returns an outbox sink which routes outbound events to topic.
+func (h *Hub) SinkAdapter(topic string) platform.Sink { return sink{h, topic} }
+func (s sink) Send(ctx context.Context, event platform.Outbound, _ platform.Delivery) error {
+	return s.hub.Publish(ctx, Event{ID: event.ID, Topic: s.topic, Tenant: event.Tenant, Type: event.Topic, TraceID: event.TraceID, OccurredAt: event.CreatedAt, Data: event.Body})
+}
