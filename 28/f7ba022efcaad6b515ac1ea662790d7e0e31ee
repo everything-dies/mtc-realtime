@@ -1,0 +1,36 @@
+README.md
+  s_b4d4f601576c51::t_c9f73383bfb849 1-6,8-32,34-41
+  s_b4d4f601576c51::t_12e1d2c472cf58 7,33
+.github/workflows/ci.yml
+  s_b4d4f601576c51::t_c9f73383bfb849 1-14
+gateway.go
+  s_b4d4f601576c51::t_4437427a50a552 1-140,150-205,220-247,252-275
+  s_b4d4f601576c51::t_c9f73383bfb849 141-149,206-219,248-251
+gateway_test.go
+  s_b4d4f601576c51::t_621be6100e3d51 1-200
+  s_b4d4f601576c51::t_12e1d2c472cf58 201-239
+go.mod
+  s_b4d4f601576c51::t_068395f0d405f3 1-5,19
+  s_b4d4f601576c51::t_4437427a50a552 6-18
+hub.go
+  s_b4d4f601576c51::t_4437427a50a552 4-12,17-23,28-31,33,35-39,44-49,55-61,66-97,101-106,110-150,154-172,176,178
+  s_b4d4f601576c51::t_068395f0d405f3 1-3,13-16,24-27,32,34,40-43,50-54,62-65,98-100,107-109,151-153,173-175,177,179
+go.sum
+  s_b4d4f601576c51::t_8190e1dc987e69 1-44
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "28f7ba022efcaad6b515ac1ea662790d7e0e31ee",
+  "prompts": {},
+  "sessions": {
+    "s_b4d4f601576c51": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c9e5-b7b7-77c1-9df8-6485b802241f",
+        "model": "gpt-6.1-terra"
+      },
+      "human_author": "Fernando Camargo <camargodelbuono@gmail.com>"
+    }
+  }
+}
