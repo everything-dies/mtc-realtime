@@ -1,0 +1,28 @@
+.github/workflows/ci.yml
+  h_c82b19fdcb9818 8-22,28
+README.md
+  h_c82b19fdcb9818 46-67
+cancel_test.go
+  h_c82b19fdcb9818 235-288
+go.mod
+  h_c82b19fdcb9818 8,13-15,23-24
+go.sum
+  h_c82b19fdcb9818 9,20-27,30-33,56-57,60-61
+hub.go
+  h_c82b19fdcb9818 26-31,43,101-103,138-149
+pgbus/pgbus.go
+  h_c82b19fdcb9818 1-238
+pgbus/pgbus_test.go
+  h_c82b19fdcb9818 1-272
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "fddd4aae135e09da2691e79ad63cc1276876b8e8",
+  "prompts": {},
+  "humans": {
+    "h_c82b19fdcb9818": {
+      "author": "Fernando Camargo <camargodelbuono@gmail.com>"
+    }
+  }
+}
