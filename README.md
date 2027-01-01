@@ -43,3 +43,25 @@ Call `hub.Close(ctx)` during shutdown before stopping the HTTP server. It stops 
 ## Cross-Replica Stream Cancellation (`v0.1.1`)
 
 Long-running token streams or exports can bind their producer context with `streamCtx, release := hub.WatchCancel(ctx, tenant, topic)`. Calling `hub.Cancel(ctx, tenant, topic)` (or enabling the opt-in authenticated `POST` endpoint via `GatewayConfig.CancelPath`) cancels matching local `WatchCancel` contexts with `ErrStreamCanceled`, closes matching SSE/WebSocket streams, records a short-lived TTL tombstone (`HubConfig.CancelTTL`, default `30s`) so late registrations observe an early stop, and synchronously propagates the signal through an optional `HubConfig.CancelBus` (e.g. PostgreSQL `LISTEN/NOTIFY`, `mtc-pubsub`, or Redis). Peer replicas invoke `hub.CancelLocal(tenant, topic)` on bus ingress to avoid broadcast loops. Every cancellation key is scoped to `(tenant, topic)` so tenants can never cancel each other's streams.
+
+## Multi-Replica `pgbus` PostgreSQL 17 Event & Cancel Bus (`v0.2.0`)
+
+To broadcast events and cancellation signals across multiple replicas using PostgreSQL 17's `LISTEN/NOTIFY`, use the `pgbus` subpackage. It implements both `realtime.EventBus` and `realtime.CancelBus` on top of `pgxpool`, enabling horizontal scaling without requiring Redis.
+
+```go
+import (
+    realtime "github.com/everything-dies/mtc-realtime"
+    "github.com/everything-dies/mtc-realtime/pgbus"
+    "github.com/jackc/pgx/v5/pgxpool"
+)
+
+bus, _ := pgbus.NewBus(pool, pgbus.Config{})
+hub := realtime.NewHub(realtime.HubConfig{
+    EventBus:  bus,
+    CancelBus: bus,
+})
+bus.Start(ctx, hub)
+defer bus.Close(ctx)
+```
+
+The `pgbus` automatically suppresses self-echos and provides resilient reconnection logic. Due to PostgreSQL's strict 8000-byte `NOTIFY` payload limit, `pgbus` enforces an honest 7.5 KB threshold for the entire JSON envelope (`ErrPayloadTooLarge`). For larger payloads or fanout throughput exceeding ~10k msgs/sec, use `mtc-pubsub` or a dedicated message broker like Redis.

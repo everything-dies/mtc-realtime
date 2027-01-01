@@ -23,6 +23,12 @@ type Event struct {
 	Data       json.RawMessage `json:"data"`
 }
 
+// EventBus propagates events across replicas
+// (for example via PostgreSQL LISTEN/NOTIFY, mtc-pubsub, or Redis).
+type EventBus interface {
+	PublishEvent(ctx context.Context, event Event) error
+}
+
 // CancelBus propagates stream cancellation signals across replicas
 // (for example via PostgreSQL LISTEN/NOTIFY, mtc-pubsub, or Redis).
 type CancelBus interface {
@@ -34,6 +40,7 @@ type CancelBus interface {
 type HubConfig struct {
 	BufferSize  int
 	HistorySize int
+	EventBus    EventBus
 	CancelBus   CancelBus
 	CancelTTL   time.Duration
 	Now         func() time.Time
@@ -91,8 +98,9 @@ func NewHub(config HubConfig) *Hub {
 	}
 }
 
-// Publish copies the payload and delivers it only to matching tenant and topic subscriptions.
-func (h *Hub) Publish(ctx context.Context, event Event) error {
+// PublishLocal validates and delivers the event to local subscribers and history.
+// It never publishes to EventBus, preventing broadcast loops when invoked by a bus consumer.
+func (h *Hub) PublishLocal(ctx context.Context, event Event) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -123,6 +131,18 @@ func (h *Hub) Publish(ctx context.Context, event Event) error {
 			h.stopLocked(s, "slow")
 			log.Printf("realtime: dropped slow subscriber")
 		}
+	}
+	return nil
+}
+
+// Publish copies the payload and delivers it to matching tenant and topic subscriptions.
+// If HubConfig.EventBus is configured, it synchronously propagates the event to peer replicas.
+func (h *Hub) Publish(ctx context.Context, event Event) error {
+	if err := h.PublishLocal(ctx, event); err != nil {
+		return err
+	}
+	if h.config.EventBus != nil {
+		return h.config.EventBus.PublishEvent(ctx, event)
 	}
 	return nil
 }

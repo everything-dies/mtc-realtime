@@ -232,3 +232,57 @@ func TestCancelConcurrentPublishSubscribeRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+type mockEventBus struct {
+	events []Event
+	mu     sync.Mutex
+}
+
+func (m *mockEventBus) PublishEvent(ctx context.Context, event Event) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.events = append(m.events, event)
+	return nil
+}
+
+func TestPublishEventBusAndLocal(t *testing.T) {
+	bus := &mockEventBus{}
+	hub := NewHub(HubConfig{EventBus: bus})
+	defer func() { _ = hub.Close(context.Background()) }()
+
+	event1 := Event{
+		ID:     "1",
+		Topic:  "topic-a",
+		Tenant: "tenant-a",
+		Type:   "msg",
+		Data:   json.RawMessage(`{"hello": 1}`),
+	}
+
+	if err := hub.Publish(context.Background(), event1); err != nil {
+		t.Fatal(err)
+	}
+
+	bus.mu.Lock()
+	if len(bus.events) != 1 {
+		t.Fatalf("expected 1 event published to bus, got %d", len(bus.events))
+	}
+	bus.mu.Unlock()
+
+	event2 := Event{
+		ID:     "2",
+		Topic:  "topic-a",
+		Tenant: "tenant-a",
+		Type:   "msg",
+		Data:   json.RawMessage(`{"hello": 2}`),
+	}
+
+	if err := hub.PublishLocal(context.Background(), event2); err != nil {
+		t.Fatal(err)
+	}
+
+	bus.mu.Lock()
+	if len(bus.events) != 1 {
+		t.Fatalf("expected still 1 event published to bus, got %d", len(bus.events))
+	}
+	bus.mu.Unlock()
+}
