@@ -1,0 +1,22 @@
+README.md
+  h_c82b19fdcb9818 43-52
+gateway.go
+  h_c82b19fdcb9818 25-26,134-143,199-213,244-246,253-255,263-265,271-273,289,307-324,329-330,338,361-374,376-377,383-385,388,390
+hub.go
+  h_c82b19fdcb9818 41-48,66-75,79-82,99-104,172-177,203-204,211-215,219-230
+limits_test.go
+  h_c82b19fdcb9818 1-340
+pgbus/pgbus_test.go
+  h_c82b19fdcb9818 160-161,173-174
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "d5eaaecf005052fbb0285707148501357e6cbb65",
+  "prompts": {},
+  "humans": {
+    "h_c82b19fdcb9818": {
+      "author": "Fernando Camargo <camargodelbuono@gmail.com>"
+    }
+  }
+}
