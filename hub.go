@@ -38,12 +38,14 @@ type CancelBus interface {
 // HubConfig controls the size of connection queues, per-tenant history, and cross-replica cancel behavior.
 // A zero HistorySize disables replay.
 type HubConfig struct {
-	BufferSize  int
-	HistorySize int
-	EventBus    EventBus
-	CancelBus   CancelBus
-	CancelTTL   time.Duration
-	Now         func() time.Time
+	BufferSize          int
+	HistorySize         int
+	MaxStreamsPerTenant int
+	MaxGlobalStreams    int
+	EventBus            EventBus
+	CancelBus           CancelBus
+	CancelTTL           time.Duration
+	Now                 func() time.Time
 }
 
 type streamKey struct{ tenant, topic string }
@@ -61,19 +63,23 @@ type cancelWatcher struct {
 
 // Hub routes events without waiting for slow subscribers.
 type Hub struct {
-	mu          sync.Mutex
-	config      HubConfig
-	subscribers map[*subscription]struct{}
-	history     map[streamKey][]Event
-	watchers    map[streamKey]map[*cancelWatcher]struct{}
-	tombstones  map[streamKey]time.Time
-	closed      bool
-	wg          sync.WaitGroup
+	mu            sync.Mutex
+	config        HubConfig
+	subscribers   map[*subscription]struct{}
+	tenantStreams map[string]int
+	totalStreams  int
+	history       map[streamKey][]Event
+	watchers      map[streamKey]map[*cancelWatcher]struct{}
+	tombstones    map[streamKey]time.Time
+	closed        bool
+	wg            sync.WaitGroup
 }
 
 var (
-	ErrClosed         = errors.New("realtime hub closed")
-	ErrStreamCanceled = errors.New("realtime stream canceled")
+	ErrClosed            = errors.New("realtime hub closed")
+	ErrStreamCanceled    = errors.New("realtime stream canceled")
+	ErrTenantStreamLimit = errors.New("tenant concurrent stream limit exceeded")
+	ErrGlobalStreamLimit = errors.New("global concurrent stream limit exceeded")
 )
 
 func NewHub(config HubConfig) *Hub {
@@ -90,11 +96,12 @@ func NewHub(config HubConfig) *Hub {
 		config.Now = time.Now
 	}
 	return &Hub{
-		config:      config,
-		subscribers: make(map[*subscription]struct{}),
-		history:     make(map[streamKey][]Event),
-		watchers:    make(map[streamKey]map[*cancelWatcher]struct{}),
-		tombstones:  make(map[streamKey]time.Time),
+		config:        config,
+		subscribers:   make(map[*subscription]struct{}),
+		tenantStreams: make(map[string]int),
+		history:       make(map[streamKey][]Event),
+		watchers:      make(map[streamKey]map[*cancelWatcher]struct{}),
+		tombstones:    make(map[streamKey]time.Time),
 	}
 }
 
@@ -162,6 +169,12 @@ func (h *Hub) subscribe(tenant string, topics []string, lastID string) (*subscri
 	if h.closed {
 		return nil, nil, ErrClosed
 	}
+	if h.config.MaxGlobalStreams > 0 && h.totalStreams >= h.config.MaxGlobalStreams {
+		return nil, nil, ErrGlobalStreamLimit
+	}
+	if h.config.MaxStreamsPerTenant > 0 && h.tenantStreams[tenant] >= h.config.MaxStreamsPerTenant {
+		return nil, nil, ErrTenantStreamLimit
+	}
 	now := h.config.Now()
 	h.pruneTombstonesLocked(now)
 	for _, topic := range topics {
@@ -187,14 +200,33 @@ func (h *Hub) subscribe(tenant string, topics []string, lastID string) (*subscri
 		}
 	}
 	h.subscribers[s] = struct{}{}
+	h.tenantStreams[tenant]++
+	h.totalStreams++
 	h.wg.Add(1)
 	return s, replay, nil
 }
 func (h *Hub) unsubscribe(s *subscription) {
 	h.mu.Lock()
 	h.stopLocked(s, "closed")
+	h.tenantStreams[s.tenant]--
+	if h.tenantStreams[s.tenant] <= 0 {
+		delete(h.tenantStreams, s.tenant)
+	}
+	h.totalStreams--
 	h.mu.Unlock()
 	h.wg.Done()
+}
+
+func (h *Hub) ActiveStreams(tenant string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.tenantStreams[tenant]
+}
+
+func (h *Hub) TotalActiveStreams() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.totalStreams
 }
 func (h *Hub) addTopic(s *subscription, topic string) bool {
 	h.mu.Lock()

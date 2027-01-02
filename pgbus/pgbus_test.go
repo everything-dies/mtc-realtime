@@ -157,8 +157,8 @@ func TestPGBusCrossReplicaEventAndCancelPG17(t *testing.T) {
 		CancelBus: busA,
 	})
 	defer func() { _ = hubA.Close(context.Background()) }()
-	if err := busA.Start(ctx, hubA); err != nil {
-		t.Fatal(err)
+	if errA := busA.Start(ctx, hubA); errA != nil {
+		t.Fatal(errA)
 	}
 	defer busA.Close(context.Background())
 
@@ -170,8 +170,8 @@ func TestPGBusCrossReplicaEventAndCancelPG17(t *testing.T) {
 		EventBus:  busB,
 		CancelBus: busB,
 	})
-	if err := busB.Start(ctx, hubB); err != nil {
-		t.Fatal(err)
+	if errB := busB.Start(ctx, hubB); errB != nil {
+		t.Fatal(errB)
 	}
 	defer func() { _ = busB.Close(context.Background()) }()
 

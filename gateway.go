@@ -22,6 +22,8 @@ type GatewayConfig struct {
 	AllowedOrigins         []string
 	AuthorizeTopic         func(context.Context, platform.Identity, string) error
 	HeartbeatInterval      time.Duration
+	IdleTimeout            time.Duration
+	MaxStreamDuration      time.Duration
 	DenyAgents, RequireMFA bool
 	MaxAuthAge             time.Duration
 }
@@ -129,6 +131,16 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, ws bool) {
 	}
 	sub, replay, err := g.config.Hub.subscribe(caller.Tenant, topics, lastID)
 	if err != nil {
+		if err == ErrTenantStreamLimit {
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "tenant concurrent stream limit exceeded", http.StatusTooManyRequests)
+			return
+		}
+		if err == ErrGlobalStreamLimit {
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "global concurrent stream limit exceeded", http.StatusServiceUnavailable)
+			return
+		}
 		if err == ErrStreamCanceled {
 			http.Error(w, "stream canceled", http.StatusGone)
 			return
@@ -184,6 +196,21 @@ func (g *Gateway) serveCancel(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 }
 func (g *Gateway) sse(w http.ResponseWriter, r *http.Request, s *subscription, replay []Event) {
+	ctx := r.Context()
+	if g.config.MaxStreamDuration > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, g.config.MaxStreamDuration)
+		defer cancel()
+	}
+
+	var idleTimerC <-chan time.Time
+	var idleTimer *time.Timer
+	if g.config.IdleTimeout > 0 {
+		idleTimer = time.NewTimer(g.config.IdleTimeout)
+		defer idleTimer.Stop()
+		idleTimerC = idleTimer.C
+	}
+
 	controller := http.NewResponseController(w)
 	finished := make(chan struct{})
 	defer close(finished)
@@ -214,12 +241,17 @@ func (g *Gateway) sse(w http.ResponseWriter, r *http.Request, s *subscription, r
 		select {
 		case <-s.done:
 			return
-		case <-r.Context().Done():
+		case <-ctx.Done():
+			return
+		case <-idleTimerC:
 			return
 		default:
 		}
 		if send(event) != nil {
 			return
+		}
+		if idleTimer != nil {
+			idleTimer.Reset(g.config.IdleTimeout)
 		}
 	}
 	ticker := time.NewTicker(g.config.HeartbeatInterval)
@@ -228,11 +260,16 @@ func (g *Gateway) sse(w http.ResponseWriter, r *http.Request, s *subscription, r
 		select {
 		case <-s.done:
 			return
-		case <-r.Context().Done():
+		case <-ctx.Done():
+			return
+		case <-idleTimerC:
 			return
 		case e := <-s.events:
 			if send(e) != nil {
 				return
+			}
+			if idleTimer != nil {
+				idleTimer.Reset(g.config.IdleTimeout)
 			}
 		case <-ticker.C:
 			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
@@ -249,7 +286,7 @@ func (g *Gateway) websocket(w http.ResponseWriter, r *http.Request, caller platf
 	if err != nil {
 		return
 	}
-	defer c.CloseNow()
+	defer func() { _ = c.CloseNow() }()
 	c.SetReadLimit(4096)
 	finished := make(chan struct{})
 	defer close(finished)
@@ -267,14 +304,30 @@ func (g *Gateway) websocket(w http.ResponseWriter, r *http.Request, caller platf
 		case <-finished:
 		}
 	}()
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
+	ctx := r.Context()
+
+	var maxTimerC <-chan time.Time
+	var maxTimer *time.Timer
+	if g.config.MaxStreamDuration > 0 {
+		maxTimer = time.NewTimer(g.config.MaxStreamDuration)
+		defer maxTimer.Stop()
+		maxTimerC = maxTimer.C
+	}
+
+	var idleTimerC <-chan time.Time
+	var idleTimer *time.Timer
+	if g.config.IdleTimeout > 0 {
+		idleTimer = time.NewTimer(g.config.IdleTimeout)
+		defer idleTimer.Stop()
+		idleTimerC = idleTimer.C
+	}
+
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
 		for {
-			_, data, err := c.Read(ctx)
-			if err != nil {
+			_, data, readErr := c.Read(ctx)
+			if readErr != nil {
 				return
 			}
 			var msg struct {
@@ -282,7 +335,7 @@ func (g *Gateway) websocket(w http.ResponseWriter, r *http.Request, caller platf
 				Topic  string `json:"topic"`
 			}
 			if json.Unmarshal(data, &msg) != nil || msg.Action != "subscribe" || g.authorize(ctx, caller, msg.Topic) != nil {
-				c.Close(websocket.StatusPolicyViolation, "subscription denied")
+				_ = c.Close(websocket.StatusPolicyViolation, "subscription denied")
 				return
 			}
 			if !g.config.Hub.addTopic(s, msg.Topic) {
@@ -305,19 +358,36 @@ func (g *Gateway) websocket(w http.ResponseWriter, r *http.Request, caller platf
 			return
 		case <-ctx.Done():
 			return
+		case <-maxTimerC:
+			_ = c.Close(websocket.StatusNormalClosure, "max stream duration reached")
+			select {
+			case <-readDone:
+			case <-time.After(5 * time.Second):
+			}
+			return
+		case <-idleTimerC:
+			_ = c.Close(websocket.StatusNormalClosure, "idle timeout reached")
+			select {
+			case <-readDone:
+			case <-time.After(5 * time.Second):
+			}
+			return
 		case e := <-s.events:
-			data, err := json.Marshal(e)
-			if err != nil {
+			data, marshalErr := json.Marshal(e)
+			if marshalErr != nil {
 				return
 			}
 			if c.Write(ctx, websocket.MessageText, data) != nil {
 				return
 			}
+			if idleTimer != nil {
+				idleTimer.Reset(g.config.IdleTimeout)
+			}
 		case <-ticker.C:
 			pingCtx, stop := context.WithTimeout(ctx, g.config.HeartbeatInterval)
-			err := c.Ping(pingCtx)
+			pingErr := c.Ping(pingCtx)
 			stop()
-			if err != nil {
+			if pingErr != nil {
 				return
 			}
 		}
