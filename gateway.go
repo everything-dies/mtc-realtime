@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -21,6 +22,7 @@ type GatewayConfig struct {
 	CancelPath             string // Optional POST endpoint (e.g. "/realtime/cancel") for authenticated stream cancellation.
 	AllowedOrigins         []string
 	AuthorizeTopic         func(context.Context, platform.Identity, string) error
+	SessionIDFunc          func(*http.Request) string
 	HeartbeatInterval      time.Duration
 	IdleTimeout            time.Duration
 	MaxStreamDuration      time.Duration
@@ -129,7 +131,14 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, ws bool) {
 	if !ws {
 		lastID = r.Header.Get("Last-Event-ID")
 	}
-	sub, replay, err := g.config.Hub.subscribe(caller.Tenant, topics, lastID)
+	subject := caller.Principal()
+	sessionID := caller.SessionID
+	if g.config.SessionIDFunc != nil {
+		if sid := g.config.SessionIDFunc(r); sid != "" {
+			sessionID = sid
+		}
+	}
+	sub, replay, err := g.config.Hub.subscribeWithIdentity(caller.Tenant, subject, sessionID, topics, lastID)
 	if err != nil {
 		if err == ErrTenantStreamLimit {
 			w.Header().Set("Retry-After", "5")
@@ -195,7 +204,7 @@ func (g *Gateway) serveCancel(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusAccepted)
 }
-func (g *Gateway) sse(w http.ResponseWriter, r *http.Request, s *subscription, replay []Event) {
+func (g *Gateway) sse(w http.ResponseWriter, r *http.Request, s *Subscription, replay []Event) {
 	ctx := r.Context()
 	if g.config.MaxStreamDuration > 0 {
 		var cancel context.CancelFunc
@@ -213,13 +222,27 @@ func (g *Gateway) sse(w http.ResponseWriter, r *http.Request, s *subscription, r
 
 	controller := http.NewResponseController(w)
 	finished := make(chan struct{})
-	defer close(finished)
+	watcherDone := make(chan struct{})
 	go func() {
+		defer close(watcherDone)
 		select {
 		case <-s.done:
+			if s.reason == "revoked" {
+				// Allow bounded time for the handler to flush the terminal revocation event
+				// before forcing the write deadline to unblock a stalled writer.
+				select {
+				case <-finished:
+					return
+				case <-time.After(time.Second):
+				}
+			}
 			_ = controller.SetWriteDeadline(time.Now())
 		case <-finished:
 		}
+	}()
+	defer func() {
+		close(finished)
+		<-watcherDone
 	}()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -237,9 +260,25 @@ func (g *Gateway) sse(w http.ResponseWriter, r *http.Request, s *subscription, r
 		}
 		return controller.Flush()
 	}
+	drainRevoked := func() {
+		if s.reason != "revoked" {
+			return
+		}
+		for {
+			select {
+			case e := <-s.events:
+				if send(e) != nil {
+					return
+				}
+			default:
+				return
+			}
+		}
+	}
 	for _, event := range replay {
 		select {
 		case <-s.done:
+			drainRevoked()
 			return
 		case <-ctx.Done():
 			return
@@ -259,6 +298,7 @@ func (g *Gateway) sse(w http.ResponseWriter, r *http.Request, s *subscription, r
 	for {
 		select {
 		case <-s.done:
+			drainRevoked()
 			return
 		case <-ctx.Done():
 			return
@@ -281,26 +321,56 @@ func (g *Gateway) sse(w http.ResponseWriter, r *http.Request, s *subscription, r
 		}
 	}
 }
-func (g *Gateway) websocket(w http.ResponseWriter, r *http.Request, caller platform.Identity, s *subscription) {
+
+func websocketCloseStatus(reason string) (websocket.StatusCode, string) {
+	switch reason {
+	case "slow":
+		return websocket.StatusPolicyViolation, "slow consumer"
+	case "canceled":
+		return websocket.StatusNormalClosure, "stream canceled"
+	case "revoked":
+		return websocket.StatusPolicyViolation, "token revoked"
+	default:
+		return websocket.StatusGoingAway, "server shutting down"
+	}
+}
+
+func (g *Gateway) websocket(w http.ResponseWriter, r *http.Request, caller platform.Identity, s *Subscription) {
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
 		return
 	}
-	defer func() { _ = c.CloseNow() }()
 	c.SetReadLimit(4096)
+	var closeOnce sync.Once
+	closeConn := func() {
+		closeOnce.Do(func() {
+			status, reason := websocketCloseStatus(s.reason)
+			_ = c.Close(status, reason)
+		})
+	}
 	finished := make(chan struct{})
-	defer close(finished)
+	watcherDone := make(chan struct{})
+	readDone := make(chan struct{})
+	defer func() {
+		close(finished)
+		_ = c.CloseNow()
+		<-watcherDone
+		<-readDone
+	}()
 	go func() {
+		defer close(watcherDone)
 		select {
 		case <-s.done:
-			status, reason := websocket.StatusGoingAway, "server shutting down"
-			switch s.reason {
-			case "slow":
-				status, reason = websocket.StatusPolicyViolation, "slow consumer"
-			case "canceled":
-				status, reason = websocket.StatusNormalClosure, "stream canceled"
+			if s.reason == "revoked" {
+				// Allow bounded time for the handler to send the terminal revocation frame
+				// before closing the connection.
+				select {
+				case <-finished:
+					return
+				case <-time.After(time.Second):
+				}
 			}
-			_ = c.Close(status, reason)
+			closeConn()
 		case <-finished:
 		}
 	}()
@@ -322,7 +392,6 @@ func (g *Gateway) websocket(w http.ResponseWriter, r *http.Request, caller platf
 		idleTimerC = idleTimer.C
 	}
 
-	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
 		for {
@@ -348,6 +417,27 @@ func (g *Gateway) websocket(w http.ResponseWriter, r *http.Request, caller platf
 	for {
 		select {
 		case <-s.done:
+			if s.reason == "revoked" {
+				for draining := true; draining; {
+					select {
+					case e := <-s.events:
+						data, marshalErr := json.Marshal(e)
+						if marshalErr != nil {
+							draining = false
+							continue
+						}
+						writeCtx, writeCancel := context.WithTimeout(ctx, time.Second)
+						writeErr := c.Write(writeCtx, websocket.MessageText, data)
+						writeCancel()
+						if writeErr != nil {
+							draining = false
+						}
+					default:
+						draining = false
+					}
+				}
+				closeConn()
+			}
 			// Let the close handshake send its status before the connection is released.
 			select {
 			case <-readDone:

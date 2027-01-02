@@ -49,13 +49,33 @@ type HubConfig struct {
 }
 
 type streamKey struct{ tenant, topic string }
-type subscription struct {
-	tenant string
-	topics map[string]bool
-	events chan Event
-	done   chan struct{}
-	reason string
+
+// Subscription represents an active topic subscription on a Hub.
+type Subscription struct {
+	tenant       string
+	subject      string
+	sessionID    string
+	topics       map[string]bool
+	events       chan Event
+	done         chan struct{}
+	reason       string
+	unsubscribed bool
 }
+
+// Events returns the channel receiving delivered events.
+func (s *Subscription) Events() <-chan Event { return s.events }
+
+// Done returns a channel closed when the subscription terminates.
+func (s *Subscription) Done() <-chan struct{} { return s.done }
+
+// Subject returns the optional subject identifier associated with the subscription.
+func (s *Subscription) Subject() string { return s.subject }
+
+// SessionID returns the optional session identifier associated with the subscription.
+func (s *Subscription) SessionID() string { return s.sessionID }
+
+// Reason returns the termination reason; callers must wait for Done() to close before reading it.
+func (s *Subscription) Reason() string { return s.reason }
 
 type cancelWatcher struct {
 	cancel context.CancelCauseFunc
@@ -65,7 +85,7 @@ type cancelWatcher struct {
 type Hub struct {
 	mu            sync.Mutex
 	config        HubConfig
-	subscribers   map[*subscription]struct{}
+	subscribers   map[*Subscription]struct{}
 	tenantStreams map[string]int
 	totalStreams  int
 	history       map[streamKey][]Event
@@ -97,7 +117,7 @@ func NewHub(config HubConfig) *Hub {
 	}
 	return &Hub{
 		config:        config,
-		subscribers:   make(map[*subscription]struct{}),
+		subscribers:   make(map[*Subscription]struct{}),
 		tenantStreams: make(map[string]int),
 		history:       make(map[streamKey][]Event),
 		watchers:      make(map[streamKey]map[*cancelWatcher]struct{}),
@@ -154,7 +174,7 @@ func (h *Hub) Publish(ctx context.Context, event Event) error {
 	return nil
 }
 
-func (h *Hub) stopLocked(s *subscription, reason string) {
+func (h *Hub) stopLocked(s *Subscription, reason string) {
 	if _, ok := h.subscribers[s]; !ok {
 		return
 	}
@@ -163,7 +183,21 @@ func (h *Hub) stopLocked(s *subscription, reason string) {
 	close(s.done)
 }
 
-func (h *Hub) subscribe(tenant string, topics []string, lastID string) (*subscription, []Event, error) {
+func (h *Hub) subscribe(tenant string, topics []string, lastID string) (*Subscription, []Event, error) {
+	return h.subscribeWithIdentity(tenant, "", "", topics, lastID)
+}
+
+// Subscribe registers a tenant-scoped subscription for topics, optionally replaying events after lastID.
+func (h *Hub) Subscribe(tenant string, topics []string, lastID string) (*Subscription, []Event, error) {
+	return h.subscribe(tenant, topics, lastID)
+}
+
+// SubscribeWithIdentity registers a tenant-scoped subscription attributed to an optional subject and sessionID.
+func (h *Hub) SubscribeWithIdentity(tenant, subject, sessionID string, topics []string) (*Subscription, []Event, error) {
+	return h.subscribeWithIdentity(tenant, subject, sessionID, topics, "")
+}
+
+func (h *Hub) subscribeWithIdentity(tenant, subject, sessionID string, topics []string, lastID string) (*Subscription, []Event, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -182,7 +216,14 @@ func (h *Hub) subscribe(tenant string, topics []string, lastID string) (*subscri
 			return nil, nil, ErrStreamCanceled
 		}
 	}
-	s := &subscription{tenant: tenant, topics: make(map[string]bool), events: make(chan Event, h.config.BufferSize), done: make(chan struct{})}
+	s := &Subscription{
+		tenant:    tenant,
+		subject:   subject,
+		sessionID: sessionID,
+		topics:    make(map[string]bool),
+		events:    make(chan Event, h.config.BufferSize),
+		done:      make(chan struct{}),
+	}
 	for _, topic := range topics {
 		s.topics[topic] = true
 	}
@@ -205,8 +246,22 @@ func (h *Hub) subscribe(tenant string, topics []string, lastID string) (*subscri
 	h.wg.Add(1)
 	return s, replay, nil
 }
-func (h *Hub) unsubscribe(s *subscription) {
+
+// Unsubscribe detaches a subscription and releases its tenant and global stream counters.
+func (h *Hub) Unsubscribe(s *Subscription) {
+	h.unsubscribe(s)
+}
+
+func (h *Hub) unsubscribe(s *Subscription) {
+	if s == nil {
+		return
+	}
 	h.mu.Lock()
+	if s.unsubscribed {
+		h.mu.Unlock()
+		return
+	}
+	s.unsubscribed = true
 	h.stopLocked(s, "closed")
 	h.tenantStreams[s.tenant]--
 	if h.tenantStreams[s.tenant] <= 0 {
@@ -215,6 +270,58 @@ func (h *Hub) unsubscribe(s *subscription) {
 	h.totalStreams--
 	h.mu.Unlock()
 	h.wg.Done()
+}
+
+// RevokeSubject immediately terminates active subscriptions matching (tenant, subject),
+// sending a non-blocking terminal revocation event when buffer space permits.
+// It returns the number of active streams revoked.
+func (h *Hub) RevokeSubject(tenant, subject string) int {
+	if tenant == "" || subject == "" {
+		return 0
+	}
+	return h.revokeWhere(tenant, func(s *Subscription) bool {
+		return s.subject == subject
+	})
+}
+
+// RevokeSession immediately terminates active subscriptions matching (tenant, sessionID),
+// sending a non-blocking terminal revocation event when buffer space permits.
+// It returns the number of active streams revoked.
+func (h *Hub) RevokeSession(tenant, sessionID string) int {
+	if tenant == "" || sessionID == "" {
+		return 0
+	}
+	return h.revokeWhere(tenant, func(s *Subscription) bool {
+		return s.sessionID == sessionID
+	})
+}
+
+func (h *Hub) revokeWhere(tenant string, match func(*Subscription) bool) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return 0
+	}
+	revokedEvent := Event{
+		Topic:      "system.revoked",
+		Tenant:     tenant,
+		Type:       "system.revoked",
+		OccurredAt: h.config.Now(),
+		Data:       json.RawMessage(`{"code":"token_revoked"}`),
+	}
+	revoked := 0
+	for s := range h.subscribers {
+		if s.tenant != tenant || !match(s) {
+			continue
+		}
+		select {
+		case s.events <- revokedEvent:
+		default:
+		}
+		h.stopLocked(s, "revoked")
+		revoked++
+	}
+	return revoked
 }
 
 func (h *Hub) ActiveStreams(tenant string) int {
@@ -228,7 +335,7 @@ func (h *Hub) TotalActiveStreams() int {
 	defer h.mu.Unlock()
 	return h.totalStreams
 }
-func (h *Hub) addTopic(s *subscription, topic string) bool {
+func (h *Hub) addTopic(s *Subscription, topic string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, ok := h.subscribers[s]; !ok {
