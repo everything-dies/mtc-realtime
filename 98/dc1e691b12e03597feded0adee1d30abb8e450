@@ -1,0 +1,19 @@
+gateway.go
+  s_32ff3622d0097e::t_8f706b0e8b0ef7 10,25,134-141,207,225,227,230-238,243-246,263-277,281,301,324-338,344-350,352-359,361,364-371,373,420-440
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "98dc1e691b12e03597feded0adee1d30abb8e450",
+  "prompts": {},
+  "sessions": {
+    "s_32ff3622d0097e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0aee4708-c61a-4b8d-a92c-b1d85b2018b5",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Fernando Camargo <camargodelbuono@gmail.com>"
+    }
+  }
+}
